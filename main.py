@@ -15,15 +15,20 @@ Method (fitted on the kit's 12 practice snapshots, three of each week kind):
   * Growth compounds with decay (0.95^t), and the projected total is scored
     in log space against the 100k target, plus a small quality bonus from
     the favorites share and the session length (a game's staying power).
-  * Week kind is estimated from the platform-wide drift (all games' daily
-    visits, second week over first) and the best candidate's score: on a
-    dead week (drift down and no strong candidate) the answer is the empty
-    list, which is the only passing answer there.
+  * Week kind is estimated from three agreeing signals — the platform-wide
+    drift (all games' daily visits, second week over first), the best
+    candidate's score, and the share of established games whose growth is
+    still sustained: on a dead week all three are weak and the answer is
+    the empty list, which is the only passing answer there. Requiring all
+    three to agree keeps a quiet week whose drift dips, or a normal week
+    whose best score is modest, from being wrongly emptied.
   * The list length adapts to how many games look like real breakouts:
-    k = round(0.75 * #{score > -0.5}), clamped to [2, 10]. Short lists on
-    quiet weeks (a wrong extra pick dilutes the nDCG-style score hard when
-    only 2-3 games break out), full 10 on viral weeks (the denominator is
-    capped at 10 ranks there, so extra picks are nearly free).
+    k = round(0.75 * #{score > -0.5}), clamped to [2, 10] — except when
+    10 or more games look strong, when the list is the full 10 (a viral
+    week has more than 10 breakouts, so the denominator is capped at 10
+    ranks and the extra picks are nearly free). Short lists on quiet
+    weeks (a wrong extra pick dilutes the nDCG-style score hard when
+    only 2-3 games break out).
 
 Deterministic: no randomness, no network, stdlib only. Runs in milliseconds.
 """
@@ -47,6 +52,8 @@ STRONG_SCORE = -0.5     # a game above this counts as a breakout candidate
 LIST_FRAC = 0.75        # list length = LIST_FRAC * #candidates, clamped
 GATE_DRIFT = 1.09       # platform drift below this + weak best => dead week
 GATE_TOP = 0.25         # best candidate score below this => dead week
+GATE_GROW = 0.15        # share of established games still growing; below
+                        # this, with low drift and a weak best, => dead week
 TARGET = 100000
 ELIGIBLE_MAX = 25000
 DAYS_AHEAD = 30
@@ -134,21 +141,41 @@ def rank_snapshot(snapshot):
     drift = (second / first) if first > 0 else 1.0
 
     scored = []
+    growing = 0
+    established = 0
     for g in games:
         if g.get("visits", ELIGIBLE_MAX) >= ELIGIBLE_MAX:
             continue
         scored.append((game_score(g), g["id"]))
+        # Third gate signal: how many established games are still growing.
+        # A dead week is weak across the board, not just low on drift.
+        d = g.get("daily_visits") or []
+        if sum(1 for v in d if v > 0) >= 7:
+            established += 1
+            h = max(1, len(d) // 2)
+            if min(log_slope(d[:h]), log_slope(d[h:])) > 0.02:
+                growing += 1
     if not scored:
         return []
     # Highest score first; id breaks ties deterministically.
     scored.sort(key=lambda t: (-t[0], t[1]))
 
     top = scored[0][0]
-    if drift < GATE_DRIFT and top < GATE_TOP:
+    grow_share = (growing / established) if established else 0.0
+    # Dead week only when ALL THREE signals agree it is dead: low platform
+    # drift, a weak best candidate, and almost no established game growing.
+    # Any one signal holding out keeps the week alive, so a quiet week
+    # whose drift dips, or a normal week whose best score is modest, is
+    # not wrongly emptied.
+    if drift < GATE_DRIFT and top < GATE_TOP and grow_share < GATE_GROW:
         return []  # dead week: nothing broke out, empty list only passes
 
     strong = sum(1 for s, _ in scored if s > STRONG_SCORE)
     k = int(round(LIST_FRAC * strong))
+    if strong >= 10:
+        # A viral week has more than 10 breakouts, so the score denominator
+        # is capped at 10 ranks: take the full list, extra picks are free.
+        k = 10
     k = max(2, min(10, k))
     return [gid for _, gid in scored[:k]]
 
